@@ -413,6 +413,34 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_device_get_buffer_type(ggml_b
     GGML_UNUSED(dev);
 }
 
+// Buffer type for tensors whose content does NOT come from the model file but is
+// written at runtime - the MoE expert slots filled by the LES reader with preadv.
+//
+// The allocator is the ordinary host one; only the identity differs, and that is the
+// whole point: llama_model::load_tensors wraps the tensors sitting on the *device
+// default* buft into the model file mapping (the `is_default_buft` check), and mapped
+// memory (MAP_PRIVATE) cannot be written. See make_alloc_only_buft() in llama-model.cpp.
+//
+// Upstream only implemented this hook for Metal, which is why the LES streaming path
+// used to be Apple-only.
+static const char * ggml_backend_cpu_buft_alloc_only_get_name(ggml_backend_buffer_type_t buft) {
+    return "CPU_ALLOC_ONLY";
+
+    GGML_UNUSED(buft);
+}
+
+static ggml_backend_buffer_type_t ggml_backend_cpu_buft_alloc_only(size_t device) {
+    static struct ggml_backend_buffer_type buft = [] {
+        struct ggml_backend_buffer_type b = *ggml_backend_cpu_buffer_type();
+        b.iface.get_name = ggml_backend_cpu_buft_alloc_only_get_name;
+        return b;
+    }();
+
+    GGML_UNUSED(device);
+
+    return &buft;
+}
+
 static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
     return ggml_backend_cpu_buffer_from_ptr(ptr, size);
 
@@ -662,6 +690,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
         return (void *)ggml_backend_cpu_set_abort_callback;
+    }
+    if (strcmp(name, "ggml_backend_dev_buffer_type_alloc_only") == 0) {
+        return (void *)ggml_backend_cpu_buft_alloc_only;
     }
     if (strcmp(name, "ggml_backend_cpu_numa_init") == 0) {
         return (void *)ggml_numa_init;

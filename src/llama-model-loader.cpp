@@ -514,7 +514,12 @@ namespace GGUFMeta {
 
     // TODO: this is not very clever - figure out something better
     template bool llama_model_loader::get_key_or_arr<std::array<int, 4>>(enum llm_kv kid, std::array<int, 4> & result, uint32_t n, bool required);
+#if !defined(__GNUC__) || defined(__clang__)
+    // GCC reports this as a duplicate explicit instantiation (the specialization is already
+    // instantiated earlier in this TU); clang and MSVC accept it. Nothing else in the tree
+    // calls this specialization, so skipping it under GCC is behaviour-neutral.
     template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required);
+#endif
     template bool llama_model_loader::get_key_or_arr<std::array<float, 512>>(enum llm_kv kid, std::array<float, 512> & result, uint32_t n, bool required);
 
 

@@ -15,7 +15,9 @@
 #include <map>
 
 // Windows compatibility: pid_t is not defined on MSVC
-#ifdef _WIN32
+// MinGW reaches sys/types.h through <thread> first, so only define it when the CRT
+// has not already done so.
+#if defined(_WIN32) && !defined(_PID_T_)
     typedef int pid_t;
 #endif
 

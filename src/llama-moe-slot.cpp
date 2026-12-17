@@ -29,6 +29,13 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+// MinGW/MSVC ship neither <sys/uio.h> nor `struct iovec`. The LES read path only needs the
+// base/len pair, so the POSIX layout is redeclared here and readv_span() serves the segments
+// with sequential reads instead of preadv().
+struct iovec {
+    void * iov_base;
+    size_t iov_len;
+};
 #else
 #include <fcntl.h>
 #include <sys/uio.h>
@@ -1464,11 +1471,36 @@ struct llama_moe_slot_runtime::impl {
                 cn++;
             }
 #ifdef _WIN32
-            std::lock_guard<std::mutex> lock(io_mutex);
-            if (_lseeki64(fd, (int64_t) (offset + done), SEEK_SET) < 0) {
-                throw std::runtime_error("failed to seek MoE experts");
+            // No preadv on Windows: serve the remaining segments one by one. The accounting
+            // above already counted the whole span, so the byte totals stay comparable with
+            // the POSIX path (one syscall per segment instead of one per span, as on macOS).
+            const size_t seg_total = total - done;
+            size_t seg_done = 0;
+            ssize_t result = 0;
+            {
+                std::lock_guard<std::mutex> lock(io_mutex);
+                while (seg_done < seg_total) {
+                    for (int k = 0; k < cn; ++k) {
+                        uint8_t * p = (uint8_t *) cur[k].iov_base;
+                        size_t left = cur[k].iov_len;
+                        while (left > 0) {
+                            if (_lseeki64(fd, (int64_t) (offset + done + seg_done), SEEK_SET) < 0) {
+                                throw std::runtime_error("failed to seek MoE experts");
+                            }
+                            const unsigned chunk = (unsigned) (left < (1u << 30) ? left : (1u << 30));
+                            const int got = _read(fd, p, chunk);
+                            if (got <= 0) {
+                                throw std::runtime_error(format(
+                                    "failed to read MoE experts at offset %zu", offset + done + seg_done));
+                            }
+                            p += got;
+                            seg_done += (size_t) got;
+                            left -= (size_t) got;
+                        }
+                    }
+                }
             }
-            const ssize_t result = _read(fd, cur[0].iov_base, (unsigned int) cur[0].iov_len);
+            result = (ssize_t) seg_done;
 #else
             const ssize_t result = preadv(fd, cur, cn, (off_t) (offset + done));
 #endif
