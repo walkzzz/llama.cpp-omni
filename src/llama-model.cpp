@@ -1413,8 +1413,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (mmap = %s, direct_io = %s)\n",
         __func__, ml.use_mmap ? "true" : "false", ml.use_direct_io ? "true" : "false");
 
+    // LES: keep CPU weight repacking OFF while the MoE slot bank is streaming.
+    //
+    // The streamed expert path preadv's a packed span straight into a slot and then
+    // runs mul_mv_id over it. With repacking enabled the same binary produces
+    // different text depending on the cache width (cache 32 vs cache 48 diverge at
+    // token ~20 on MiniCPM5-15B-A2.5B), while with repacking off every cache width,
+    // window width, prefetch depth, hit rate (0-91%) and n_ctx (512-2048) agree
+    // character for character over 128-256 token generations. Repacking is a speed
+    // optimisation only, so drop it rather than let it silently change the output of
+    // a run that has to be reproducible.
+    const bool les_streaming = params.moe_slot_bank > 0;
+    if (les_streaming && params.use_extra_bufts) {
+        LLAMA_LOG_INFO("%s: MoE slot bank is on, disabling CPU weight repacking "
+                       "(keeps the streamed path bit-identical to the resident baseline)\n",
+                       __func__);
+    }
+
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts && !les_streaming, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback
