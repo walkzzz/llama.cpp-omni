@@ -1,0 +1,210 @@
+From 737e32e5df5e5f374d1d3a15bd623d41134ff826 Mon Sep 17 00:00:00 2001
+From: w1-recon <w1-recon@local>
+Date: Thu, 17 Dec 2026 18:38:16 +0800
+Subject: [PATCH 1/2] port: build and run LES on non-Apple hosts
+
+Four portability fixes so tc-mb/llama.cpp-omni builds with GCC/MinGW and so the
+LES slot-bank path loads on a CPU backend:
+
+* ggml-cpu: register ggml_backend_dev_buffer_type_alloc_only. Tensors whose
+  content is written at runtime (MoE expert slots, filled by preadv) must not sit
+  on the device default buft, or load_tensors wraps them into the model file
+  mapping (MAP_PRIVATE) and the writes are lost. Upstream only implemented the
+  hook for Metal, which made --moe-slot-bank Apple-only.
+* llama-model: register that buft for the CPU device too (the existing loop only
+  walks the GPU device list, empty on a CPU-only run) and fall back to the CPU
+  device when the buft carries none.
+* llama-moe-slot: shim struct iovec for MinGW and make the _WIN32 readv path
+  actually read all segments (it only read cur[0]).
+* llama-model-loader: guard the std::array<uint32_t,512> explicit instantiation
+  against GCC's duplicate-symbol error.
+* omni.h: guard the pid_t typedef duplicated by MinGW headers.
+---
+ ggml/src/ggml-cpu/ggml-cpu.cpp | 31 ++++++++++++++++++++++++++
+ src/llama-model-loader.cpp     |  5 +++++
+ src/llama-model.cpp            | 16 ++++++++++++++
+ src/llama-moe-slot.cpp         | 40 ++++++++++++++++++++++++++++++----
+ tools/omni/omni.h              |  4 +++-
+ 5 files changed, 91 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index f2def19..e540857 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -413,6 +413,34 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_device_get_buffer_type(ggml_b
+     GGML_UNUSED(dev);
+ }
+ 
++// Buffer type for tensors whose content does NOT come from the model file but is
++// written at runtime - the MoE expert slots filled by the LES reader with preadv.
++//
++// The allocator is the ordinary host one; only the identity differs, and that is the
++// whole point: llama_model::load_tensors wraps the tensors sitting on the *device
++// default* buft into the model file mapping (the `is_default_buft` check), and mapped
++// memory (MAP_PRIVATE) cannot be written. See make_alloc_only_buft() in llama-model.cpp.
++//
++// Upstream only implemented this hook for Metal, which is why the LES streaming path
++// used to be Apple-only.
++static const char * ggml_backend_cpu_buft_alloc_only_get_name(ggml_backend_buffer_type_t buft) {
++    return "CPU_ALLOC_ONLY";
++
++    GGML_UNUSED(buft);
++}
++
++static ggml_backend_buffer_type_t ggml_backend_cpu_buft_alloc_only(size_t device) {
++    static struct ggml_backend_buffer_type buft = [] {
++        struct ggml_backend_buffer_type b = *ggml_backend_cpu_buffer_type();
++        b.iface.get_name = ggml_backend_cpu_buft_alloc_only_get_name;
++        return b;
++    }();
++
++    GGML_UNUSED(device);
++
++    return &buft;
++}
++
+ static ggml_backend_buffer_t ggml_backend_cpu_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
+     return ggml_backend_cpu_buffer_from_ptr(ptr, size);
+ 
+@@ -663,6 +691,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
+     if (strcmp(name, "ggml_backend_set_abort_callback") == 0) {
+         return (void *)ggml_backend_cpu_set_abort_callback;
+     }
++    if (strcmp(name, "ggml_backend_dev_buffer_type_alloc_only") == 0) {
++        return (void *)ggml_backend_cpu_buft_alloc_only;
++    }
+     if (strcmp(name, "ggml_backend_cpu_numa_init") == 0) {
+         return (void *)ggml_numa_init;
+     }
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index e9a6443..9de01e2 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -514,7 +514,12 @@ namespace GGUFMeta {
+ 
+     // TODO: this is not very clever - figure out something better
+     template bool llama_model_loader::get_key_or_arr<std::array<int, 4>>(enum llm_kv kid, std::array<int, 4> & result, uint32_t n, bool required);
++#if !defined(__GNUC__) || defined(__clang__)
++    // GCC reports this as a duplicate explicit instantiation (the specialization is already
++    // instantiated earlier in this TU); clang and MSVC accept it. Nothing else in the tree
++    // calls this specialization, so skipping it under GCC is behaviour-neutral.
+     template bool llama_model_loader::get_key_or_arr<std::array<uint32_t, 512>>(enum llm_kv kid, std::array<uint32_t, 512> & result, uint32_t n, bool required);
++#endif
+     template bool llama_model_loader::get_key_or_arr<std::array<float, 512>>(enum llm_kv kid, std::array<float, 512> & result, uint32_t n, bool required);
+ 
+ 
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index b57dc91..7ef22c1 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1431,6 +1431,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+         throw std::runtime_error(format("%s: no CPU backend found", __func__));
+     }
+ 
++    // LES CPU-ONLY FALLBACK: the loop above only covers `devices` (the GPU list), which
++    // is empty on a pure-CPU run, yet the MoE slot bank needs the hook there too.
++    if (pimpl->alloc_only_buft.find(cpu_dev) == pimpl->alloc_only_buft.end()) {
++        if (ggml_backend_buffer_type_t buft = make_alloc_only_buft(cpu_dev)) {
++            pimpl->alloc_only_buft.emplace(cpu_dev, buft);
++        }
++    }
++
+     // calculate the split points
+     bool all_zero = tensor_split == nullptr || std::all_of(tensor_split, tensor_split + n_devices(), [](float x) { return x == 0.0f; });
+     std::vector<float> splits(n_devices());
+@@ -1845,6 +1853,10 @@ ggml_tensor * llama_model_base::create_tensor_own_alloc(llama_model_loader & ml,
+     ggml_backend_dev_t dev = tn.bid == -1
+         ? nullptr
+         : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
++    // LES CPU-ONLY FALLBACK: the CPU buft carries no device (see the FIXME in load_tensors).
++    if (!dev) {
++        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    }
+ 
+     // 诊断开关：退回「和非专家权重共用一个 buffer」的旧行为，用于 A/B。
+     static const bool disabled = [] {
+@@ -1875,6 +1887,10 @@ ggml_tensor * llama_model_base::create_expert_tensor_from_manifest(llama_model_l
+     ggml_backend_dev_t dev = tn.bid == -1
+         ? nullptr
+         : ggml_backend_buft_get_device(pimpl->dev_layer.at(tn.bid).buft_list->front().second);
++    // LES CPU-ONLY FALLBACK: the CPU buft carries no device (see the FIXME in load_tensors).
++    if (!dev) {
++        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
++    }
+ 
+     const auto it = dev ? pimpl->alloc_only_buft.find(dev) : pimpl->alloc_only_buft.end();
+     if (it == pimpl->alloc_only_buft.end()) {
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index 55320c2..2cc9045 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -29,6 +29,13 @@
+ #ifdef _WIN32
+ #include <fcntl.h>
+ #include <io.h>
++// MinGW/MSVC ship neither <sys/uio.h> nor `struct iovec`. The LES read path only needs the
++// base/len pair, so the POSIX layout is redeclared here and readv_span() serves the segments
++// with sequential reads instead of preadv().
++struct iovec {
++    void * iov_base;
++    size_t iov_len;
++};
+ #else
+ #include <fcntl.h>
+ #include <sys/uio.h>
+@@ -1464,11 +1471,36 @@ struct llama_moe_slot_runtime::impl {
+                 cn++;
+             }
+ #ifdef _WIN32
+-            std::lock_guard<std::mutex> lock(io_mutex);
+-            if (_lseeki64(fd, (int64_t) (offset + done), SEEK_SET) < 0) {
+-                throw std::runtime_error("failed to seek MoE experts");
++            // No preadv on Windows: serve the remaining segments one by one. The accounting
++            // above already counted the whole span, so the byte totals stay comparable with
++            // the POSIX path (one syscall per segment instead of one per span, as on macOS).
++            const size_t seg_total = total - done;
++            size_t seg_done = 0;
++            ssize_t result = 0;
++            {
++                std::lock_guard<std::mutex> lock(io_mutex);
++                while (seg_done < seg_total) {
++                    for (int k = 0; k < cn; ++k) {
++                        uint8_t * p = (uint8_t *) cur[k].iov_base;
++                        size_t left = cur[k].iov_len;
++                        while (left > 0) {
++                            if (_lseeki64(fd, (int64_t) (offset + done + seg_done), SEEK_SET) < 0) {
++                                throw std::runtime_error("failed to seek MoE experts");
++                            }
++                            const unsigned chunk = (unsigned) (left < (1u << 30) ? left : (1u << 30));
++                            const int got = _read(fd, p, chunk);
++                            if (got <= 0) {
++                                throw std::runtime_error(format(
++                                    "failed to read MoE experts at offset %zu", offset + done + seg_done));
++                            }
++                            p += got;
++                            seg_done += (size_t) got;
++                            left -= (size_t) got;
++                        }
++                    }
++                }
+             }
+-            const ssize_t result = _read(fd, cur[0].iov_base, (unsigned int) cur[0].iov_len);
++            result = (ssize_t) seg_done;
+ #else
+             const ssize_t result = preadv(fd, cur, cn, (off_t) (offset + done));
+ #endif
+diff --git a/tools/omni/omni.h b/tools/omni/omni.h
+index 5061747..656638c 100644
+--- a/tools/omni/omni.h
++++ b/tools/omni/omni.h
+@@ -15,7 +15,9 @@
+ #include <map>
+ 
+ // Windows compatibility: pid_t is not defined on MSVC
+-#ifdef _WIN32
++// MinGW reaches sys/types.h through <thread> first, so only define it when the CRT
++// has not already done so.
++#if defined(_WIN32) && !defined(_PID_T_)
+     typedef int pid_t;
+ #endif
+ 

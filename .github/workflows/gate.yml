@@ -1,0 +1,27 @@
+# 门禁逻辑回归（不测模型）。
+# 完整测量需要 8.5 GiB 模型与构建产物（D:\les 布局），公共 runner 上跑不了，
+# 所以这里只守住"判决逻辑不许悄悄坏掉"这一层：
+# 干净 / 噪声 / 分叉 / PPL 漂移 / 腿噪声 / 配置不一致 / 装置死亡 / 缺腿 / 冷态三种情形。
+name: gate-selftest
+
+on:
+  push:
+    paths:
+      - 'les-win/scripts/gate_ts.py'
+      - '.github/workflows/gate.yml'
+  pull_request:
+    paths:
+      - 'les-win/scripts/gate_ts.py'
+  workflow_dispatch:
+
+jobs:
+  selftest:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: verdict logic selftest (12 cases, no model)
+        working-directory: les-win/scripts
+        run: python gate_ts.py --selftest

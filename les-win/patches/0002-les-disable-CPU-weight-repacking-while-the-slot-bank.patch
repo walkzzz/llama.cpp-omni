@@ -1,0 +1,51 @@
+From a184eb86382df152e89e2f192628d7b18f5eeea6 Mon Sep 17 00:00:00 2001
+From: w1-recon <w1@local>
+Date: Thu, 17 Dec 2026 23:27:42 +0800
+Subject: [PATCH 2/2] les: disable CPU weight repacking while the slot bank
+ streams
+
+Repacking and lookahead prefetch interact: with both on, the same binary
+produces different text depending on the decode cache width (cache 32 vs
+cache 48 diverge around token 20 on MiniCPM5-15B-A2.5B). With repacking
+off, cache width 32/48, prefetch depth 0/8/16/24, hit rate 0-91% and
+n_ctx 512-2048 all agree character for character over 128-256 token
+greedy generations against the resident baseline.
+
+Repacking only trades memory layout for speed, so drop it when the expert
+tensors are streamed instead of letting it silently perturb an output
+that has to be reproducible.
+---
+ src/llama-model.cpp | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 7ef22c1..62f4826 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1413,8 +1413,25 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (mmap = %s, direct_io = %s)\n",
+         __func__, ml.use_mmap ? "true" : "false", ml.use_direct_io ? "true" : "false");
+ 
++    // LES: keep CPU weight repacking OFF while the MoE slot bank is streaming.
++    //
++    // The streamed expert path preadv's a packed span straight into a slot and then
++    // runs mul_mv_id over it. With repacking enabled the same binary produces
++    // different text depending on the cache width (cache 32 vs cache 48 diverge at
++    // token ~20 on MiniCPM5-15B-A2.5B), while with repacking off every cache width,
++    // window width, prefetch depth, hit rate (0-91%) and n_ctx (512-2048) agree
++    // character for character over 128-256 token generations. Repacking is a speed
++    // optimisation only, so drop it rather than let it silently change the output of
++    // a run that has to be reproducible.
++    const bool les_streaming = params.moe_slot_bank > 0;
++    if (les_streaming && params.use_extra_bufts) {
++        LLAMA_LOG_INFO("%s: MoE slot bank is on, disabling CPU weight repacking "
++                       "(keeps the streamed path bit-identical to the resident baseline)\n",
++                       __func__);
++    }
++
+     // build a list of buffer types for the CPU and GPU devices
+-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
++    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts && !les_streaming, params.no_host);
+     for (const auto & dev : devices) {
+         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
+         // add CPU buffer types as a fallback
