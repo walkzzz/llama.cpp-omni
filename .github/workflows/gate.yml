@@ -1,7 +1,8 @@
 # 门禁逻辑回归（不测模型）。
-# 完整测量需要 8.5 GiB 模型与构建产物（D:\les 布局），公共 runner 上跑不了，
-# 所以这里只守住"判决逻辑不许悄悄坏掉"这一层：
-# 干净 / 噪声 / 分叉 / PPL 漂移 / 腿噪声 / 配置不一致 / 装置死亡 / 缺腿 / 冷态三种情形。
+# 完整测量需要带 8.5 GiB 模型与构建产物的自托管 runner（D:\les 布局），公共 runner 上跑不了，
+# 所以这里只守住"判决逻辑不许悄悄坏掉"这一层：干净/噪声/分叉/漂移/腿噪声/配置不一致/装置死亡/缺腿/冷态三例。
+# 放到仓库里时，脚本目录为 les-win/scripts/（与 les-win/ 证据目录一致）；已在真实 GitHub 上跑通：
+# https://github.com/walkzzz/llama.cpp-omni/actions/runs/50301359512
 name: gate-selftest
 
 on:
